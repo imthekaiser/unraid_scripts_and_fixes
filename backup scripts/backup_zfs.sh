@@ -1,10 +1,5 @@
 #!/bin/bash
 #set -x
-# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
-# #   Script for snapshoting and/or replication a zfs dataset locally or remotely using zfs or rsync dependimg on the destination         # #
-# #   (needs Unraid 6.12 or above)                                                                                                        # #
-# #   by - SpaceInvaderOne                                                                                                                # # 
-# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
 #
 # Main Variables
 #
@@ -17,8 +12,8 @@ notify_tune="no"  # as well as a notifiction, if sucessful it will play the Mari
 #
 ####################
 # Source for snapshotting and/or replication
-source_pool="apool"  #this is the zpool in which your source dataset resides (note the does NOT start with /mnt/)
-source_dataset="media_home"   #this is the name of the dataset you want to snapshot and/or replicate
+source_pool="cpool"  #this is the zpool in which your source dataset resides (note the does NOT start with /mnt/)
+source_dataset="admin"   #this is the name of the dataset you want to snapshot and/or replicate
                                 #If using auto snapshots souce pool CAN NOT contain spaces. This is because sanoid config doesnt handle them
 #
 ####################
@@ -26,19 +21,27 @@ source_dataset="media_home"   #this is the name of the dataset you want to snaps
 #zfs snapshot settings
 autosnapshots="yes" # set to "yes" to have script auto snapshot your source dataset. Set to "no" to skip snapshotting.
 #
-#snapshot retention policy (default below works well, but change to suit)
+#Source snapshot retention policy (default below works well, but change to suit)
 snapshot_hours="0"
-snapshot_days="30"
-snapshot_weeks="52"
+snapshot_days="7"
+snapshot_weeks="4"
 snapshot_months="12"
-snapshot_years="2"
+snapshot_years="1"
+#
+# Destination snapshot retention policy. Defaults to the source retention policy,
+# but can be changed independently if you want longer or shorter retention on backup storage.
+destination_snapshot_hours="0"
+destination_snapshot_days="7"
+destination_snapshot_weeks="4"
+destination_snapshot_months="12"
+destination_snapshot_years="3"
 #
 ####################
 #
 # remote server variables (leave as is (set to "no") if not backing up to another server)
 destination_remote="no" # set to "no" for local backup to "yes" for a remote backup (remote location should be accessable paired with ssh with shared keys)
 remote_user="root"  #remote user (an Unraid server will be root)
-remote_server="10.1.10.21" #remote servers name or ip
+remote_server="10.1.1.10" #remote servers name or ip
 #
 ####################
 #
@@ -49,7 +52,7 @@ replication="zfs"   #this is set to the method for how you want to have the sour
 ##########
 # zfs replication variables. You do NOT need these if replication set to "rsync" or "none"
 destination_pool="disk22"  #this is the zpool in which your destination dataset will be created
-parent_destination_dataset="backup" #this is the parent dataset in which a child dataset will be created containing the replicated data (zfs replication)
+parent_destination_dataset="backup_tower" #this is the parent dataset in which a child dataset will be created containing the replicated data (zfs replication)
 # For ZFS replication syncoid is used. The below variable sets some options for that.
 # "strict-mirror" Strict mirroring that both mirrors the source and repairs mismatches (uses --force-delete flag).This will delete snapshots in the destination which are not in the source.
 # "basic" Basic replication without any additional flags will not delete snapshots in destination if not in the source
@@ -72,6 +75,7 @@ zfs_destination_path="$destination_pool"/"$parent_destination_dataset"/"$source_
 destination_rsync_location="$parent_destination_folder"/"$source_pool"_"$source_dataset"
 sanoid_config_dir="/mnt/user/system/sanoid/"
 sanoid_config_complete_path="$sanoid_config_dir""$source_pool"_"$source_dataset"/
+destination_sanoid_config_complete_path="$sanoid_config_dir""$source_pool"_"$source_dataset"_destination/
 #
 ####################
 #
@@ -179,6 +183,14 @@ pre_run_checks() {
       unraid_notify "$msg" "failure"
       exit 1
     fi
+    if [ "$replication" = "zfs" ]; then
+      if ! ssh "${remote_user}@${remote_server}" '[ -x /usr/local/sbin/sanoid ] && [ -f /etc/sanoid/sanoid.defaults.conf ]' &>/dev/null; then
+        msg='Sanoid or sanoid.defaults.conf was not found on the remote destination server. Install Sanoid on the destination before enabling destination pruning.'
+        echo "$msg"
+        unraid_notify "$msg" "failure"
+        exit 1
+      fi
+    fi
   else
     echo "Replication target is a local/same server."
   fi
@@ -239,37 +251,143 @@ pre_run_checks() {
 create_sanoid_config() {
   # only make config if autosnapshots is set to "yes"
   if [ "${autosnapshots}" != "yes" ]; then
-    return
+    return 0
   fi
-  #
-  # check if the configuration directory exists, if not create it
+
+  # create config directory if needed
   if [ ! -d "${sanoid_config_complete_path}" ]; then
-    mkdir -p "${sanoid_config_complete_path}"
+    mkdir -p "${sanoid_config_complete_path}" || return 1
   fi
-  #
-  # check if the sanoid.defaults.conf file exists in the configuration directory, if not copy it from the default location
+
+  # copy defaults if needed
   if [ ! -f "${sanoid_config_complete_path}sanoid.defaults.conf" ]; then
-    cp /etc/sanoid/sanoid.defaults.conf "${sanoid_config_complete_path}sanoid.defaults.conf"
+    cp /etc/sanoid/sanoid.defaults.conf "${sanoid_config_complete_path}sanoid.defaults.conf" || return 1
   fi
-  #
-  # check if a configuration file has already been created from a previous run, if so exit the function
-  if [ -f "${sanoid_config_complete_path}sanoid.conf" ]; then
-    return
+
+  local config_file="${sanoid_config_complete_path}sanoid.conf"
+  local tmp_config
+  tmp_config=$(mktemp "${sanoid_config_complete_path}sanoid.conf.tmp.XXXXXX") || return 1
+
+  # build desired config from current script variables
+  cat > "${tmp_config}" <<EOF
+[${source_path}]
+use_template = production
+recursive = yes
+
+[template_production]
+hourly = ${snapshot_hours}
+daily = ${snapshot_days}
+weekly = ${snapshot_weeks}
+monthly = ${snapshot_months}
+yearly = ${snapshot_years}
+autosnap = yes
+autoprune = yes
+EOF
+
+  # if config already matches, do nothing
+  if [ -f "${config_file}" ] && cmp -s "${tmp_config}" "${config_file}"; then
+    rm -f "${tmp_config}"
+    echo "Sanoid config unchanged: ${config_file}"
+    return 0
   fi
+
+  # backup old config before replacing it
+  if [ -f "${config_file}" ]; then
+    cp "${config_file}" "${config_file}.bak.$(date +%Y%m%d_%H%M%S)" || {
+      rm -f "${tmp_config}"
+      return 1
+    }
+  fi
+
+  # replace config with updated retention policy
+  mv "${tmp_config}" "${config_file}" || return 1
+  echo "Sanoid config updated: ${config_file}"
+}
 #
-# this  creates the new configuration file based off variables for retention
-  echo "[${source_path}]" > "${sanoid_config_complete_path}sanoid.conf"
-  echo "use_template = production" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "recursive = yes" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "[template_production]" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "hourly = ${snapshot_hours}" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "daily = ${snapshot_days}" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "weekly = ${snapshot_weeks}" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "monthly = ${snapshot_months}" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "yearly = ${snapshot_years}" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "autosnap = yes" >> "${sanoid_config_complete_path}sanoid.conf"
-  echo "autoprune = yes" >> "${sanoid_config_complete_path}sanoid.conf"
+####################
+#
+# This function will build a Sanoid config file for pruning the ZFS destination dataset.
+# It does not create snapshots on the destination; it only prunes replicated Sanoid snapshots.
+create_destination_sanoid_config() {
+  # destination pruning only applies to ZFS replication
+  if [ "${replication}" != "zfs" ]; then
+    echo "ZFS replication not set. Skipping destination Sanoid config."
+    return 0
+  fi
+
+  local tmp_config
+  tmp_config=$(mktemp) || return 1
+
+  cat > "${tmp_config}" <<EOF
+[${zfs_destination_path}]
+use_template = destination
+recursive = yes
+
+[template_destination]
+hourly = ${destination_snapshot_hours}
+daily = ${destination_snapshot_days}
+weekly = ${destination_snapshot_weeks}
+monthly = ${destination_snapshot_months}
+yearly = ${destination_snapshot_years}
+autosnap = no
+autoprune = yes
+EOF
+
+  if [ "${destination_remote}" = "yes" ]; then
+    local remote_config_dir="${destination_sanoid_config_complete_path}"
+    local remote_config_file="${remote_config_dir}sanoid.conf"
+    local remote_tmp_config="${remote_config_dir}sanoid.conf.tmp.$$"
+
+    ssh "${remote_user}@${remote_server}" "mkdir -p \"${remote_config_dir}\"" || { rm -f "${tmp_config}"; return 1; }
+
+    ssh "${remote_user}@${remote_server}" "if [ ! -f \"${remote_config_dir}sanoid.defaults.conf\" ]; then cp /etc/sanoid/sanoid.defaults.conf \"${remote_config_dir}sanoid.defaults.conf\"; fi" || { rm -f "${tmp_config}"; return 1; }
+
+    scp -q "${tmp_config}" "${remote_user}@${remote_server}:${remote_tmp_config}" || { rm -f "${tmp_config}"; return 1; }
+
+    ssh "${remote_user}@${remote_server}" "
+      if [ -f \"${remote_config_file}\" ] && cmp -s \"${remote_tmp_config}\" \"${remote_config_file}\"; then
+        rm -f \"${remote_tmp_config}\"
+        echo \"Destination Sanoid config unchanged: ${remote_config_file}\"
+      else
+        if [ -f \"${remote_config_file}\" ]; then
+          cp \"${remote_config_file}\" \"${remote_config_file}.bak.\$(date +%Y%m%d_%H%M%S)\" || exit 1
+        fi
+        mv \"${remote_tmp_config}\" \"${remote_config_file}\" || exit 1
+        echo \"Destination Sanoid config updated: ${remote_config_file}\"
+      fi
+    " || { rm -f "${tmp_config}"; return 1; }
+
+    rm -f "${tmp_config}"
+    return 0
+  fi
+
+  # local destination config
+  mkdir -p "${destination_sanoid_config_complete_path}" || { rm -f "${tmp_config}"; return 1; }
+
+  if [ ! -f "${destination_sanoid_config_complete_path}sanoid.defaults.conf" ]; then
+    cp /etc/sanoid/sanoid.defaults.conf "${destination_sanoid_config_complete_path}sanoid.defaults.conf" || { rm -f "${tmp_config}"; return 1; }
+  fi
+
+  local config_file="${destination_sanoid_config_complete_path}sanoid.conf"
+  local tmp_config_dest
+  tmp_config_dest=$(mktemp "${destination_sanoid_config_complete_path}sanoid.conf.tmp.XXXXXX") || { rm -f "${tmp_config}"; return 1; }
+  mv "${tmp_config}" "${tmp_config_dest}" || { rm -f "${tmp_config}" "${tmp_config_dest}"; return 1; }
+
+  if [ -f "${config_file}" ] && cmp -s "${tmp_config_dest}" "${config_file}"; then
+    rm -f "${tmp_config_dest}"
+    echo "Destination Sanoid config unchanged: ${config_file}"
+    return 0
+  fi
+
+  if [ -f "${config_file}" ]; then
+    cp "${config_file}" "${config_file}.bak.$(date +%Y%m%d_%H%M%S)" || {
+      rm -f "${tmp_config_dest}"
+      return 1
+    }
+  fi
+
+  mv "${tmp_config_dest}" "${config_file}" || return 1
+  echo "Destination Sanoid config updated: ${config_file}"
 }
 #
 ####################
@@ -281,6 +399,7 @@ autosnap() {
     # Create the snapshots on the source directory using Sanoid if required
     echo "creating the automatic snapshots using sanoid based off retention policy"
     /usr/local/sbin/sanoid --configdir="${sanoid_config_complete_path}" --take-snapshots
+
     #
     # check the exit status of the sanoid command 
     if [ $? -eq 0 ]; then
@@ -299,13 +418,64 @@ autosnap() {
 #
 # This fuction will autoprune the source dataset using sanoid
 autoprune() {
-  # rheck if autosnapshots is set to "yes" before creating snapshots
   if [[ "${autosnapshots}" == "yes" ]]; then
-   echo "pruning the automatic snapshots using sanoid based off retention policy"
-# run Sanoid to prune snapshots based on retention policy
-/usr/local/sbin/sanoid --configdir="${sanoid_config_complete_path}" --prune-snapshots
+    echo "pruning the automatic snapshots using sanoid based off retention policy"
+
+    if /usr/local/sbin/sanoid \
+      --configdir="${sanoid_config_complete_path}" \
+      --prune-snapshots \
+      --force-update \
+      --verbose; then
+        unraid_notify "Automatic snapshot pruning using Sanoid was successful for source: ${source_path}" "success"
+    else
+        unraid_notify "Automatic snapshot pruning using Sanoid failed for source: ${source_path}" "failure"
+        return 1
+    fi
   else
-    echo "Autosnapshots are not set to 'yes', skipping..."
+    echo "Autosnapshots are not set to 'yes', skipping prune..."
+  fi
+}
+#
+####################
+#
+# This function will autoprune the destination ZFS dataset using Sanoid.
+autoprune_destination() {
+  if [ "${replication}" != "zfs" ]; then
+    echo "ZFS replication not set. Skipping destination prune."
+    return 0
+  fi
+
+  echo "pruning the replicated snapshots on the ZFS destination using sanoid based off destination retention policy"
+
+  if [ "${destination_remote}" = "yes" ]; then
+    if ! ssh "${remote_user}@${remote_server}" "zfs list -H \"${zfs_destination_path}\" >/dev/null 2>&1"; then
+      unraid_notify "Destination dataset does not exist on remote server: ${zfs_destination_path}" "failure"
+      return 1
+    fi
+
+    if ssh "${remote_user}@${remote_server}" "/usr/local/sbin/sanoid --configdir=\"${destination_sanoid_config_complete_path}\" --prune-snapshots --force-update --verbose"; then
+      unraid_notify "Destination snapshot pruning using Sanoid was successful for remote destination: ${zfs_destination_path}" "success"
+    else
+      unraid_notify "Destination snapshot pruning using Sanoid failed for remote destination: ${zfs_destination_path}" "failure"
+      return 1
+    fi
+    return 0
+  fi
+
+  if ! zfs list -H "${zfs_destination_path}" >/dev/null 2>&1; then
+    unraid_notify "Destination dataset does not exist locally: ${zfs_destination_path}" "failure"
+    return 1
+  fi
+
+  if /usr/local/sbin/sanoid \
+    --configdir="${destination_sanoid_config_complete_path}" \
+    --prune-snapshots \
+    --force-update \
+    --verbose; then
+      unraid_notify "Destination snapshot pruning using Sanoid was successful for local destination: ${zfs_destination_path}" "success"
+  else
+      unraid_notify "Destination snapshot pruning using Sanoid failed for local destination: ${zfs_destination_path}" "failure"
+      return 1
   fi
 }
 #
@@ -353,6 +523,7 @@ zfs_replication() {
     # Use syncoid to replicate snapshot to the destination dataset
     echo "Starting ZFS replication using syncoid with mode: ${syncoid_mode}"
     /usr/local/sbin/syncoid $syncoid_send_options $syncoid_receive_options "${syncoid_flags[@]}" "${source_path}" "${destination}"
+
     if [ $? -eq 0 ]; then
       if [ "$destination_remote" = "yes" ]; then
         unraid_notify "ZFS replication was successful from source: ${source_path} to remote destination: ${destination}" "success"
@@ -426,7 +597,7 @@ rsync -azvh --delete $link_dest -e ssh "${snapshot_mount_point}/" "${remote_user
                 # Rsync the snapshot to the local destination with link-dest
               #  rsync -avv --delete $link_dest "${snapshot_mount_point}/" "${rsync_destination}/"
               echo "Executing local rsync: rsync -avh --delete $link_dest \"${snapshot_mount_point}/\" \"${rsync_destination}/\""
-rsync -avh --delete $link_dest "${snapshot_mount_point}/" "${rsync_destination}/"
+rsync -avh --delete "$link_dest" "${snapshot_mount_point}/" "${rsync_destination}/"
 
                 if [ $? -ne 0 ]; then
                     unraid_notify "Rsync replication failed from source: ${source_path} to local destination: ${rsync_destination}" "failure"
@@ -478,9 +649,11 @@ rsync -avh --delete $link_dest "${snapshot_mount_point}/" "${rsync_destination}/
 ########################################
 #
 # run the above functions 
-pre_run_checks
-create_sanoid_config
-autosnap
-rsync_replication
-zfs_replication
-autoprune
+pre_run_checks || exit 1
+create_sanoid_config || exit 1
+create_destination_sanoid_config || exit 1
+autosnap || exit 1
+rsync_replication || exit 1
+zfs_replication || exit 1
+autoprune_destination || exit 1
+autoprune || exit 1
