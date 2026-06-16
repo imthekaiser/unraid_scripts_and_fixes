@@ -1,46 +1,72 @@
 # An example for a custom unraid SMB config
-# This forces user to align with your share.  Great if you need to shre 99:100
+# This forces user to align with your share.  Great if you need to share 99:100
 # Also has config info to add ZFS shanpshots to Windows Shadow Copies. (Make sure naming pattern matches your snapshot name)
 
-interfaces = 10.11.21.20/24 10.11.11.20/24 10.11.41.20/24  # What interfaces to listen on
+interfaces = 10.1.50.10/24 10.11.11.10/24  # What interfaces to listen on
 deadtime = 30
 use sendfile = yes
 min receivefile size = 16384
 
-[admin]                                                                                                                                                                 
-path = /mnt/user/admin
-public = no
-browseable = yes
-valid users = user1 user2 root                                                                                                                                                     
-guest ok = no
-writeable = yes
-read only = no
-inherit permissions = yes
-force user = root
-force group = root
-create mask = 0660
-directory mask = 0777
-vfs objects = shadow_copy2
-shadow: snapdir = .zfs/snapshot
-shadow: sort = desc
-shadow: format = autosnap_%Y-%m-%d_%H:%M:%S_daily
-shadow: localtime =  yes
+    [global]
+        vfs objects = fruit streams_xattr ## For Apple & Timemachine
+        ea support = yes
+        netbios name = TOWER
+        netbios aliases = TOWER
 
-[appdata]                                                                                                                                                                 
-path = /mnt/user/appdata
-public = no
-browseable = yes
-valid users = user1 user2                                                                                                                                                     
-guest ok = no
-writeable = yes
-read only = no
-inherit permissions = yes
-force user = nobody
-force group = users
-create mask = 0660
-directory mask = 0777
-vfs objects = shadow_copy2
-shadow: snapdir = .zfs/snapshot
-shadow: sort = desc
-shadow: format = autosnap_%Y-%m-%d_%H:%M:%S_daily
-shadow: localtime =  yes
+    [admin]
+        path = /mnt/user/admin
+        comment =
+        case sensitive = auto
+        preserve case = yes
+        short preserve case = yes
+    ## SMB Acess Policy
+        valid users = user1 user2
+        guest ok = no
+        browseable = yes
+        public = no
+        writeable = yes
+        read only = no
+    ## Restrict by client IP
+        hosts allow = 10.1.50.100 10.1.50.101
+        hosts deny = ALL
+    ## File Level Owner & Perms
+        inherit permissions = yes
+        force user = root
+        force group = root
+        create mask = 0660
+        directory mask = 0777
+    ## ZFS & Shadow Copies
+        vfs objects = shadow_copy2 streams_xattr
+        shadow: snapdir = .zfs/snapshot
+        shadow: sort = desc
+        shadow: format = autosnap_%Y-%m-%d_%H:%M:%S_daily  # This must match your snapshot naming pattern
+        shadow: localtime =  yes
+
+    [appdata]
+        path = /mnt/user/appdata
+        comment =
+        case sensitive = auto
+        preserve case = yes
+        short preserve case = yes
+    ## SMB Acess Policy
+        valid users = user1 user2
+        guest ok = no
+        browseable = no
+        public = no
+        writeable = yes
+        read only = no
+    ## Restrict by client IP
+        hosts allow = 10.1.50.100 10.1.50.101
+        hosts deny = ALL
+    ## File Level Owner & Perms
+        inherit permissions = yes
+        force user = nobody
+        force group = users
+        create mask = 0660
+        directory mask = 0777
+    ## ZFS & Shadow
+        vfs objects = shadow_copy2 streams_xattr
+        shadow: snapdir = .zfs/snapshot
+        shadow: sort = desc
+        shadow: format = autosnap_%Y-%m-%d_%H:%M:%S_daily
+        shadow: localtime =  yes

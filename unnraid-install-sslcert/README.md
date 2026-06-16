@@ -49,6 +49,9 @@ Host pfsense
 ssh pfsense
 ```
 
+# How was AI used in this script?
+AI Was not used to create this script
+
 Changelog:
 v1.0
 - Depreciated rsync in favor of more simple copy command
