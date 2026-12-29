@@ -573,6 +573,19 @@ rsync_replication() {
             local rsync_destination="$2"
             local relative_dataset_path="$3"
             get_previous_backup
+            # A child dataset is only an empty folder in its parent's snapshot. Leave the children out of
+            # the parent's copy, or --delete empties their backups before each child is copied itself.
+            # A link at a child's path is neither copied nor kept: the child would be copied through it.
+            local dataset="${source_path}${relative_dataset_path}"
+            local datasets child
+            local -a excludes=()
+            if ! datasets=$(zfs list -r -H -o name "${dataset}"); then
+                unraid_notify "Failed to list the child datasets of ${dataset}. Nothing was copied for it." "failure"
+                return 1
+            fi
+            for child in ${datasets}; do
+                [ "${child}" = "${dataset}" ] || excludes+=("--filter=hide /${child#"${dataset}"/}" "--filter=protect /${child#"${dataset}"/}/")
+            done
             local link_dest_path="${destination_rsync_location}/${previous_backup}${relative_dataset_path}"
             [ -z "$previous_backup" ] && local link_dest="" || local link_dest="--link-dest=${link_dest_path}"
             echo "Link dest value is: $link_dest"
@@ -584,8 +597,8 @@ rsync_replication() {
                 [ "$rsync_type" = "incremental" ] && ssh "${remote_user}@${remote_server}" "mkdir -p \"${rsync_destination}\""
                 # Rsync the snapshot to the remote destination with link-dest
                 #rsync -azvvv --delete $link_dest -e ssh "${snapshot_mount_point}/" "${remote_user}@${remote_server}:${rsync_destination}/"
-                echo "Executing remote rsync: rsync -azvh --delete $link_dest -e ssh \"${snapshot_mount_point}/\" \"${remote_user}@${remote_server}:${rsync_destination}/\""
-rsync -azvh --delete $link_dest -e ssh "${snapshot_mount_point}/" "${remote_user}@${remote_server}:${rsync_destination}/"
+                echo "Executing remote rsync: rsync -azvh --delete ${excludes[*]} $link_dest -e ssh \"${snapshot_mount_point}/\" \"${remote_user}@${remote_server}:${rsync_destination}/\""
+rsync -azvh --delete "${excludes[@]}" ${link_dest:+"$link_dest"} -e ssh "${snapshot_mount_point}/" "${remote_user}@${remote_server}:${rsync_destination}/"
 
                 if [ $? -ne 0 ]; then
                     unraid_notify "Rsync replication failed from source: ${source_path} to remote destination: ${remote_user}@${remote_server}:${rsync_destination}" "failure"
@@ -596,8 +609,8 @@ rsync -azvh --delete $link_dest -e ssh "${snapshot_mount_point}/" "${remote_user
                 [ "$rsync_type" = "incremental" ] && mkdir -p "${rsync_destination}"
                 # Rsync the snapshot to the local destination with link-dest
               #  rsync -avv --delete $link_dest "${snapshot_mount_point}/" "${rsync_destination}/"
-              echo "Executing local rsync: rsync -avh --delete $link_dest \"${snapshot_mount_point}/\" \"${rsync_destination}/\""
-rsync -avh --delete "$link_dest" "${snapshot_mount_point}/" "${rsync_destination}/"
+              echo "Executing local rsync: rsync -avh --delete ${excludes[*]} $link_dest \"${snapshot_mount_point}/\" \"${rsync_destination}/\""
+rsync -avh --delete "${excludes[@]}" ${link_dest:+"$link_dest"} "${snapshot_mount_point}/" "${rsync_destination}/"
 
                 if [ $? -ne 0 ]; then
                     unraid_notify "Rsync replication failed from source: ${source_path} to local destination: ${rsync_destination}" "failure"
@@ -607,6 +620,8 @@ rsync -avh --delete "$link_dest" "${snapshot_mount_point}/" "${rsync_destination
         }
         #
         echo "making a temporary zfs snapshot for rsync"
+        # An interrupted run leaves its temporary snapshot behind, and the name is always the same.
+        zfs destroy "${source_path}@${snapshot_name}" 2>/dev/null
         zfs snapshot "${source_path}@${snapshot_name}"
         if [ $? -ne 0 ]; then
             unraid_notify "Failed to create ZFS snapshot for rsync: ${source_path}@${snapshot_name}" "failure"
@@ -614,7 +629,8 @@ rsync -avh --delete "$link_dest" "${snapshot_mount_point}/" "${rsync_destination
         fi
         #
         local snapshot_mount_point="/mnt/${source_path}/.zfs/snapshot/${snapshot_name}"
-        do_rsync "${snapshot_mount_point}" "${destination}" ""
+        local failed="no"
+        do_rsync "${snapshot_mount_point}" "${destination}" "" || failed="yes"
         #
         echo "deleting temporary snapshot"
         zfs destroy "${source_path}@${snapshot_name}"
@@ -624,17 +640,49 @@ rsync -avh --delete "$link_dest" "${snapshot_mount_point}/" "${rsync_destination
         fi
         #
         # Replication for child sub-datasets
-        local child_datasets=$(zfs list -r -H -o name "${source_path}" | tail -n +2)
+        local child_datasets
+        if ! child_datasets=$(zfs list -r -H -o name "${source_path}"); then
+            unraid_notify "Failed to list the child datasets of ${source_path}. They were not copied." "failure"
+            return 1
+        fi
         #
+        # Copying the parent also clears an old link or file where a child's folder goes. When a dataset
+        # was not copied, leave out everything below it, or a child could be copied through such a link.
+        local not_copied=""   # one dataset per line
+        [ "$failed" = "yes" ] && not_copied="${source_path}"
         for child_dataset in ${child_datasets}; do
+            [ "${child_dataset}" = "${source_path}" ] && continue
+            if grep -qxF -- "${child_dataset%/*}" <<< "${not_copied}"; then
+                unraid_notify "Skipped ${child_dataset}, because the dataset above it was not copied." "failure"
+                not_copied+=$'\n'"${child_dataset}"
+                continue
+            fi
             local relative_path=$(echo "${child_dataset}" | sed "s|^${source_path}/||g")
             echo "making a temporary zfs snapshot (child) for rsync"
-            zfs snapshot "${child_dataset}@${snapshot_name}"
+            zfs destroy "${child_dataset}@${snapshot_name}" 2>/dev/null
+            if ! zfs snapshot "${child_dataset}@${snapshot_name}"; then
+                unraid_notify "Failed to create ZFS snapshot for rsync: ${child_dataset}@${snapshot_name}" "failure"
+                failed="yes"
+                not_copied+=$'\n'"${child_dataset}"
+                continue
+            fi
             snapshot_mount_point="/mnt/${child_dataset}/.zfs/snapshot/${snapshot_name}"
             child_destination="${destination}/${relative_path}"
-            do_rsync "${snapshot_mount_point}" "${child_destination}" "/${relative_path}"
-            zfs destroy "${child_dataset}@${snapshot_name}"
+            if ! do_rsync "${snapshot_mount_point}" "${child_destination}" "/${relative_path}"; then
+                failed="yes"
+                not_copied+=$'\n'"${child_dataset}"
+            fi
+            if ! zfs destroy "${child_dataset}@${snapshot_name}"; then
+                unraid_notify "Failed to delete ZFS snapshot after rsync: ${child_dataset}@${snapshot_name}" "failure"
+                failed="yes"
+            fi
         done
+        #
+        # Each failure above has already sent its own notification.
+        if [ "$failed" = "yes" ]; then
+            echo "Rsync replication did not copy everything. See the errors above."
+            return 1
+        fi
         #
         # Send a single success Unraid notification after all datasets (main and child) have been processed.
         if [ "$destination_remote" = "yes" ]; then
