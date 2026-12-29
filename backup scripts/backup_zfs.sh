@@ -575,6 +575,7 @@ rsync_replication() {
             get_previous_backup
             # A child dataset is only an empty folder in its parent's snapshot. Leave the children out of
             # the parent's copy, or --delete empties their backups before each child is copied itself.
+            # A link at a child's path is neither copied nor kept: the child would be copied through it.
             local dataset="${source_path}${relative_dataset_path}"
             local datasets child
             local -a excludes=()
@@ -583,7 +584,7 @@ rsync_replication() {
                 return 1
             fi
             for child in ${datasets}; do
-                [ "${child}" = "${dataset}" ] || excludes+=("--exclude=/${child#"${dataset}"/}/")
+                [ "${child}" = "${dataset}" ] || excludes+=("--filter=hide /${child#"${dataset}"/}" "--filter=protect /${child#"${dataset}"/}/")
             done
             local link_dest_path="${destination_rsync_location}/${previous_backup}${relative_dataset_path}"
             [ -z "$previous_backup" ] && local link_dest="" || local link_dest="--link-dest=${link_dest_path}"
@@ -647,12 +648,13 @@ rsync -avh --delete "${excludes[@]}" ${link_dest:+"$link_dest"} "${snapshot_moun
         #
         # Copying the parent also clears an old link or file where a child's folder goes. When a dataset
         # was not copied, leave out everything below it, or a child could be copied through such a link.
-        local not_copied=""
+        local not_copied=""   # one dataset per line
         [ "$failed" = "yes" ] && not_copied="${source_path}"
         for child_dataset in ${child_datasets}; do
             [ "${child_dataset}" = "${source_path}" ] && continue
-            if [ -n "${not_copied}" ] && [[ "${child_dataset}" == "${not_copied}/"* ]]; then
-                echo "Skipping ${child_dataset}, because ${not_copied} was not copied."
+            if grep -qxF -- "${child_dataset%/*}" <<< "${not_copied}"; then
+                unraid_notify "Skipped ${child_dataset}, because the dataset above it was not copied." "failure"
+                not_copied+=$'\n'"${child_dataset}"
                 continue
             fi
             local relative_path=$(echo "${child_dataset}" | sed "s|^${source_path}/||g")
@@ -661,14 +663,14 @@ rsync -avh --delete "${excludes[@]}" ${link_dest:+"$link_dest"} "${snapshot_moun
             if ! zfs snapshot "${child_dataset}@${snapshot_name}"; then
                 unraid_notify "Failed to create ZFS snapshot for rsync: ${child_dataset}@${snapshot_name}" "failure"
                 failed="yes"
-                not_copied="${child_dataset}"
+                not_copied+=$'\n'"${child_dataset}"
                 continue
             fi
             snapshot_mount_point="/mnt/${child_dataset}/.zfs/snapshot/${snapshot_name}"
             child_destination="${destination}/${relative_path}"
             if ! do_rsync "${snapshot_mount_point}" "${child_destination}" "/${relative_path}"; then
                 failed="yes"
-                not_copied="${child_dataset}"
+                not_copied+=$'\n'"${child_dataset}"
             fi
             if ! zfs destroy "${child_dataset}@${snapshot_name}"; then
                 unraid_notify "Failed to delete ZFS snapshot after rsync: ${child_dataset}@${snapshot_name}" "failure"
