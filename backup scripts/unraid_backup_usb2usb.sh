@@ -10,8 +10,24 @@ EXCLUDE=(--exclude=**/.git/ --exclude=**/.vscode/ --exclude=**/.vscode-server/ -
 # Define source directory
 SRC="/boot"
 
+# A failed tar must count as a failure, not only a failed xz
+set -o pipefail
+FAILED=0
+
 # Loop over each destination
 for DEST in "${DESTINATIONS[@]}"; do
+    # Unraid itself runs from memory. If the stick or the array is not mounted, the destination is only a
+    # folder in memory, and the backup would be gone after a reboot. Check the nearest folder that exists.
+    EXISTING="$DEST"
+    while [ ! -d "$EXISTING" ]; do EXISTING=$(dirname "$EXISTING"); done
+    case "$(stat -f -c %T "$EXISTING")" in
+        tmpfs|ramfs|rootfs|overlayfs)
+            echo "ERROR: $DEST is not on a mounted disk. Nothing was copied there."
+            FAILED=1
+            continue
+            ;;
+    esac
+
     # Create a timestamp
     TIMESTAMP=$(date +"%Y-%m-%d--%H-%M-%S")
 
@@ -22,15 +38,21 @@ for DEST in "${DESTINATIONS[@]}"; do
     RSYNC_FLAGS=(-rptgoDv --no-links --backup --backup-dir="$BACKUP_DIR")
 
     # Perform rsync backup
-    rsync "${RSYNC_FLAGS[@]}" "${EXCLUDE[@]}" "$SRC/" "$DEST/"
+    if ! rsync "${RSYNC_FLAGS[@]}" "${EXCLUDE[@]}" "$SRC/" "$DEST/"; then
+        echo "ERROR: the copy to $DEST is not complete."
+        FAILED=1
+    fi
 
     # Check if the backup directory has files
     if [ -d "$BACKUP_DIR" ] && [ "$(ls -A "$BACKUP_DIR")" ]; then
-        # Compress the backup directory
-        tar -cf - -C "$BACKUP_DIR" . | xz -9 > "$BACKUP_DIR.tar.xz"
-
-        # Optionally, remove the uncompressed backup directory
-        rm -rf "$BACKUP_DIR"
+        # Compress the old versions, and remove the uncompressed folder only when that worked
+        if tar -cf - -C "$BACKUP_DIR" . | xz -9 > "$BACKUP_DIR.tar.xz"; then
+            rm -rf "$BACKUP_DIR"
+        else
+            echo "ERROR: could not compress $BACKUP_DIR. The old versions stay in that folder."
+            rm -f "$BACKUP_DIR.tar.xz"
+            FAILED=1
+        fi
     else
         # Remove the potentially empty backup directory
         rm -rf "$BACKUP_DIR"
@@ -38,4 +60,8 @@ for DEST in "${DESTINATIONS[@]}"; do
     fi
 done
 
+if [ "$FAILED" -ne 0 ]; then
+    echo "------------------------Finished with errors, see above!----------------------------"
+    exit 1
+fi
 echo "------------------------Rsync Done!----------------------------"
