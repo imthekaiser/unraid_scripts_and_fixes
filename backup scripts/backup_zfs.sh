@@ -619,6 +619,8 @@ rsync -avh --delete "${excludes[@]}" ${link_dest:+"$link_dest"} "${snapshot_moun
         }
         #
         echo "making a temporary zfs snapshot for rsync"
+        # An interrupted run leaves its temporary snapshot behind, and the name is always the same.
+        zfs destroy "${source_path}@${snapshot_name}" 2>/dev/null
         zfs snapshot "${source_path}@${snapshot_name}"
         if [ $? -ne 0 ]; then
             unraid_notify "Failed to create ZFS snapshot for rsync: ${source_path}@${snapshot_name}" "failure"
@@ -643,18 +645,31 @@ rsync -avh --delete "${excludes[@]}" ${link_dest:+"$link_dest"} "${snapshot_moun
             return 1
         fi
         #
+        # Copying the parent also clears an old link or file where a child's folder goes. When a dataset
+        # was not copied, leave out everything below it, or a child could be copied through such a link.
+        local not_copied=""
+        [ "$failed" = "yes" ] && not_copied="${source_path}"
         for child_dataset in ${child_datasets}; do
             [ "${child_dataset}" = "${source_path}" ] && continue
+            if [ -n "${not_copied}" ] && [[ "${child_dataset}" == "${not_copied}/"* ]]; then
+                echo "Skipping ${child_dataset}, because ${not_copied} was not copied."
+                continue
+            fi
             local relative_path=$(echo "${child_dataset}" | sed "s|^${source_path}/||g")
             echo "making a temporary zfs snapshot (child) for rsync"
+            zfs destroy "${child_dataset}@${snapshot_name}" 2>/dev/null
             if ! zfs snapshot "${child_dataset}@${snapshot_name}"; then
                 unraid_notify "Failed to create ZFS snapshot for rsync: ${child_dataset}@${snapshot_name}" "failure"
                 failed="yes"
+                not_copied="${child_dataset}"
                 continue
             fi
             snapshot_mount_point="/mnt/${child_dataset}/.zfs/snapshot/${snapshot_name}"
             child_destination="${destination}/${relative_path}"
-            do_rsync "${snapshot_mount_point}" "${child_destination}" "/${relative_path}" || failed="yes"
+            if ! do_rsync "${snapshot_mount_point}" "${child_destination}" "/${relative_path}"; then
+                failed="yes"
+                not_copied="${child_dataset}"
+            fi
             if ! zfs destroy "${child_dataset}@${snapshot_name}"; then
                 unraid_notify "Failed to delete ZFS snapshot after rsync: ${child_dataset}@${snapshot_name}" "failure"
                 failed="yes"
