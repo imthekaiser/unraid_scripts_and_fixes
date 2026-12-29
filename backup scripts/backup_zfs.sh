@@ -583,7 +583,7 @@ rsync_replication() {
                 return 1
             fi
             for child in ${datasets}; do
-                [ "${child}" = "${dataset}" ] || excludes+=("--exclude=/${child#"${dataset}"/}")
+                [ "${child}" = "${dataset}" ] || excludes+=("--exclude=/${child#"${dataset}"/}/")
             done
             local link_dest_path="${destination_rsync_location}/${previous_backup}${relative_dataset_path}"
             [ -z "$previous_backup" ] && local link_dest="" || local link_dest="--link-dest=${link_dest_path}"

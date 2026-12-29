@@ -21,7 +21,7 @@ for DEST in "${DESTINATIONS[@]}"; do
     EXISTING="$DEST"
     while [ ! -d "$EXISTING" ]; do EXISTING=$(dirname "$EXISTING"); done
     case "$(stat -f -c %T "$EXISTING")" in
-        tmpfs|ramfs|rootfs|overlayfs)
+        ""|tmpfs|ramfs|rootfs|overlayfs)
             echo "ERROR: $DEST is not on a mounted disk. Nothing was copied there."
             FAILED=1
             continue
@@ -34,8 +34,9 @@ for DEST in "${DESTINATIONS[@]}"; do
     # Backup directory path
     BACKUP_DIR="$DEST/backup_versions/$TIMESTAMP"
 
-    # Options/flags for rsync
-    RSYNC_FLAGS=(-rptgoDv --no-links --backup --backup-dir="$BACKUP_DIR")
+    # Options/flags for rsync. Owner and group are left out: the Unraid stick has none to keep, and a
+    # FAT stick as the destination refuses them, which would make every run look like a failed copy.
+    RSYNC_FLAGS=(-rptDv --no-links --backup --backup-dir="$BACKUP_DIR")
 
     # Perform rsync backup
     if ! rsync "${RSYNC_FLAGS[@]}" "${EXCLUDE[@]}" "$SRC/" "$DEST/"; then
@@ -55,7 +56,7 @@ for DEST in "${DESTINATIONS[@]}"; do
         fi
     else
         # Remove the potentially empty backup directory
-        rm -rf "$BACKUP_DIR"
+        rmdir "$BACKUP_DIR" 2>/dev/null
         echo "No files were changed, so no backup was created in $DEST."
     fi
 done
